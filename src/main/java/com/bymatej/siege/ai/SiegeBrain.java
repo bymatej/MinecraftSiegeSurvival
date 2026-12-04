@@ -8,14 +8,20 @@ import io.papermc.paper.entity.LookAnchor;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Tag;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Openable;
 import org.bukkit.block.data.Bisected;
+import org.bukkit.entity.AbstractSkeleton;
+import org.bukkit.entity.Blaze;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Mob;
+import org.bukkit.entity.Pillager;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
@@ -42,6 +48,24 @@ public final class SiegeBrain {
     private static final double PROGRESS_EPSILON = 0.6;
     /** Control ticks without progress before the mob starts to look for a way in. */
     private static final int STUCK_TICKS = 8;
+    /** The same for a hunting mob: it gives up on the walk sooner. */
+    private static final int HUNT_STUCK_TICKS = 4;
+    /** A hunting melee mob closer than this, with a line of sight, fights on its own. */
+    private static final double MELEE_ENGAGE_DISTANCE = 3.0;
+    /** A hunting ranged mob closer than this, with a line of sight, shoots on its own. */
+    private static final double RANGED_ENGAGE_DISTANCE = 12.0;
+    /** A goal this far below the mob makes it look for a ledge to jump down. */
+    private static final double DROP_BELOW = 2.5;
+    /** How far down a landing is searched; a deeper drop is never taken. */
+    private static final int DROP_SCAN = 32;
+    /** Extra blocks added to a fall: the push off the edge adds a little height. */
+    private static final double DROP_PADDING = 0.5;
+    /** Ticks a mob is pushed off its ledge before the attempt is given up. */
+    private static final int DROP_TICKS = 30;
+    /** Control ticks between two searches for a ledge that came up empty. */
+    private static final int DROP_COOLDOWN = 4;
+    /** The sideways speed that pushes a mob off its ledge. */
+    private static final double DROP_PUSH = 0.22;
     /** Ticks a ladder climb may take before the mob gives up and walks on. */
     private static final int CLIMB_TIMEOUT_TICKS = 200;
     /** Ticks a mob may spend building itself up before it gives up. */
@@ -88,12 +112,18 @@ public final class SiegeBrain {
         memories.keySet().removeIf(id -> !active.contains(id));
         int miningSlots = Math.max(0, plugin.getConfig().getInt("mining.max-concurrent-miners", 8));
         double pathSpeed = Math.max(0.1, plugin.getConfig().getDouble("ai.path-speed", 1.25));
+        // From the second wave on - and after a third of the first wave - the
+        // mobs hunt: they go for a player anywhere in the arena, path to him
+        // actively and use every way up without waiting to get stuck first.
+        boolean hunting = game.hunting();
+        double huntSpeed = Math.max(0.1, plugin.getConfig().getDouble("ai.hunt-speed", 1.4));
+        int stuckLimit = hunting ? HUNT_STUCK_TICKS : STUCK_TICKS;
         for (UUID id : active) {
             Entity entity = Bukkit.getEntity(id);
             if (!(entity instanceof Mob mob) || !mob.isValid() || mob.isDead()) continue;
             if (mob.getWorld() != anchor.getWorld()) continue;
             Memory memory = memories.computeIfAbsent(id, unused -> new Memory());
-            Player target = chooseTarget(mob, memory);
+            Player target = chooseTarget(mob, memory, hunting);
             // The mobs hunt the players. The anchor is the goal only when no
             // player is around - it marks the fortress and the spawn area.
             Location goal = target != null ? target.getLocation() : anchor;
@@ -111,9 +141,8 @@ public final class SiegeBrain {
             }
             if (target != null) {
                 mob.setTarget(target);
-                // A mob that fights does not climb.
-                memory.ladder = null;
-                memory.climbPhase = null;
+                // A mob on a ladder climbs to the top before it fights: letting
+                // go halfway drops it back to the ground below the player.
                 raiseShield(mob, true, target.getLocation().distanceSquared(mob.getLocation()));
             } else {
                 if (mob.getTarget() != null) mob.setTarget(null);
@@ -132,33 +161,53 @@ public final class SiegeBrain {
             }
             // A mob on a ladder or on a pillar is steered by the fast tick, so
             // the pathfinder must not fight it. The same is true for a jump.
-            if (memory.ladder != null || memory.pillar || memory.jumpTicks > 0) {
+            if (memory.ladder != null || memory.pillar || memory.jumpTicks > 0 || memory.dropTicks > 0) {
                 memory.progress.reset();
                 continue;
+            }
+            // A mob on a tree top or a ledge above its goal jumps down - but
+            // only where the fall does not kill it.
+            if (memory.dropCooldown > 0) {
+                memory.dropCooldown--;
+            } else if (shouldDescend(mob, goal, memory, stuckLimit)) {
+                if (startDrop(mob, goal, memory)) {
+                    memory.progress.reset();
+                    continue;
+                }
+                memory.dropCooldown = DROP_COOLDOWN;
             }
             if (target == null && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 4)) {
                 mob.getPathfinder().moveTo(goal, pathSpeed);
                 memory.pathTick = 0;
             }
+            // A hunting mob does not wait for its own AI: the plugin paths it
+            // to the player until it is close enough to fight on its own.
+            if (target != null && hunting && !engaged(mob, target, distance)
+                    && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 2)) {
+                mob.getPathfinder().moveTo(goal, huntSpeed);
+                memory.pathTick = 0;
+            }
             // A mob that is stuck does not get anywhere on its own: the plugin
             // paths it to the player itself.
-            if (target != null && memory.progress.stuckTicks() >= STUCK_TICKS) {
-                mob.getPathfinder().moveTo(goal, pathSpeed);
+            if (target != null && memory.progress.stuckTicks() >= stuckLimit) {
+                mob.getPathfinder().moveTo(goal, hunting ? huntSpeed : pathSpeed);
             }
             // Paper's A* does not climb, so a ladder is the way up and the
-            // plugin steers the mob up the ladder itself.
+            // plugin steers the mob up the ladder itself. A hunting mob takes
+            // a ladder next to it as soon as its goal is above it.
             if (plugin.getConfig().getBoolean("ai.ladder-climbing", true)
-                    && (memory.progress.stuckTicks() >= STUCK_TICKS || pathBlocked(mob))
+                    && (memory.progress.stuckTicks() >= stuckLimit || pathBlocked(mob)
+                        || (hunting && goal.getY() > mob.getLocation().getY() + 1.5))
                     && startClimb(mob, goal, memory)) {
                 memory.progress.reset();
                 continue;
             }
             // The ground in front of a stuck mob: a step up, a gap or a bridge.
-            if (memory.progress.stuckTicks() >= STUCK_TICKS && handleTerrain(mob, goal, memory)) {
+            if (memory.progress.stuckTicks() >= stuckLimit && handleTerrain(mob, goal, memory)) {
                 memory.progress.reset();
                 continue;
             }
-            if ((memory.breaching || memory.progress.stuckTicks() >= STUCK_TICKS
+            if ((memory.breaching || memory.progress.stuckTicks() >= stuckLimit
                     || memory.breakTarget != null)
                     && plugin.getConfig().getBoolean("mining.enabled", false)) {
                 // Bound planner work: only a few miners can search each control tick.
@@ -229,6 +278,7 @@ public final class SiegeBrain {
                 memory.ladder = null;
                 memory.climbPhase = null;
                 memory.pillar = false;
+                memory.dropTicks = 0;
                 continue;
             }
             Location goal = goal(mob, anchor);
@@ -238,6 +288,10 @@ public final class SiegeBrain {
             }
             if (memory.pillar) {
                 drivePillar(mob, goal, memory);
+                continue;
+            }
+            if (memory.dropTicks > 0) {
+                driveDrop(mob, memory);
                 continue;
             }
             if (memory.jumpTicks > 0) {
@@ -395,6 +449,129 @@ public final class SiegeBrain {
     }
 
     /**
+     * True when the mob should look for a ledge to jump down: its goal is
+     * well below it and it stands on a tree (leaves or logs) or is stuck.
+     */
+    private boolean shouldDescend(Mob mob, Location goal, Memory memory, int stuckLimit) {
+        if (!plugin.getConfig().getBoolean("ai.drop-down", true)) return false;
+        if (!mob.isOnGround()) return false;
+        Location position = mob.getLocation();
+        if (goal.getY() >= position.getY() - DROP_BELOW) return false;
+        Material floor = position.clone().subtract(0, 0.2, 0).getBlock().getType();
+        boolean onTree = Tag.LEAVES.isTagged(floor) || Tag.LOGS.isTagged(floor);
+        return onTree || memory.progress.stuckTicks() >= stuckLimit;
+    }
+
+    /**
+     * Looks for an open edge next to the mob and the landing below it, and
+     * pushes the mob off the edge that is survivable and closest to the goal.
+     * A drop that would kill the mob - too deep for its health, into lava,
+     * into the void or out of the arena - is never taken.
+     */
+    private boolean startDrop(Mob mob, Location goal, Memory memory) {
+        Location position = mob.getLocation();
+        World world = mob.getWorld();
+        int feet = position.getBlockY();
+        int mx = position.getBlockX(), mz = position.getBlockZ();
+        int minY = world.getMinHeight();
+        List<FallRisk.Landing> landings = new ArrayList<>();
+        List<int[]> cells = new ArrayList<>();
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                int x = mx + dx, z = mz + dz;
+                // The mob has to get to the edge: the cell and the one on the
+                // way to it must be free at feet and head height.
+                if (!walkable(world, x, feet, z)) continue;
+                int wx = mx + Integer.signum(dx), wz = mz + Integer.signum(dz);
+                if (!walkable(world, wx, feet, wz)) continue;
+                if (!world.getBlockAt(x, feet - 1, z).isPassable()) continue; // no edge here
+                FallRisk.Landing landing = landing(world, x, feet, z, minY, goal);
+                if (landing == null) continue;
+                if (game.outside(new Location(world, x + 0.5, feet, z + 0.5))) continue;
+                landings.add(landing);
+                cells.add(new int[]{x, z});
+            }
+        }
+        int chosen = FallRisk.pick(landings, mob.getHealth(),
+                attribute(mob, Attribute.SAFE_FALL_DISTANCE, 3.0),
+                attribute(mob, Attribute.FALL_DAMAGE_MULTIPLIER, 1.0));
+        if (chosen < 0) return false;
+        memory.dropX = cells.get(chosen)[0];
+        memory.dropZ = cells.get(chosen)[1];
+        memory.dropStartY = position.getY();
+        memory.dropTicks = DROP_TICKS;
+        memory.terrainAction = "drop " + (int) Math.round(landings.get(chosen).fall());
+        mob.getPathfinder().stopPathfinding();
+        return true;
+    }
+
+    /** True when a mob fits into the cell: feet and head are free and not lava. */
+    private boolean walkable(World world, int x, int feet, int z) {
+        Block low = world.getBlockAt(x, feet, z);
+        Block high = world.getBlockAt(x, feet + 1, z);
+        return low.isPassable() && high.isPassable()
+                && !dangerous(low.getType()) && !dangerous(high.getType());
+    }
+
+    /**
+     * The landing below an open edge: the first block that stops the fall.
+     * Returns null when nothing stops it within the scan (the void or a very
+     * deep pit), so such a drop is never considered.
+     */
+    private FallRisk.Landing landing(World world, int x, int feet, int z, int minY, Location goal) {
+        boolean hazard = false;
+        for (int y = feet - 1; y >= Math.max(minY, feet - DROP_SCAN); y--) {
+            Block block = world.getBlockAt(x, y, z);
+            Material type = block.getType();
+            if (dangerous(type)) hazard = true;
+            if (type == Material.WATER) {
+                return new FallRisk.Landing(feet - (y + 1), true, hazard, goalDistance(x, y + 1, z, goal));
+            }
+            if (!block.isPassable()) {
+                double fall = feet - (y + 1) + DROP_PADDING;
+                return new FallRisk.Landing(fall, false, hazard, goalDistance(x, y + 1, z, goal));
+            }
+        }
+        return null;
+    }
+
+    /** Blocks that hurt a mob that falls into them or lands on them. */
+    private static boolean dangerous(Material type) {
+        return switch (type) {
+            case LAVA, FIRE, SOUL_FIRE, MAGMA_BLOCK, CACTUS, CAMPFIRE, SOUL_CAMPFIRE,
+                 SWEET_BERRY_BUSH, POWDER_SNOW, POINTED_DRIPSTONE, WITHER_ROSE, COBWEB -> true;
+            default -> false;
+        };
+    }
+
+    private static double goalDistance(int x, int y, int z, Location goal) {
+        return Math.hypot(x + 0.5 - goal.getX(), z + 0.5 - goal.getZ()) + Math.abs(y - goal.getY());
+    }
+
+    private static double attribute(Mob mob, Attribute attribute, double fallback) {
+        AttributeInstance instance = mob.getAttribute(attribute);
+        return instance == null ? fallback : instance.getValue();
+    }
+
+    /** Pushes the mob off its ledge until it falls. */
+    private void driveDrop(Mob mob, Memory memory) {
+        memory.dropTicks--;
+        Location position = mob.getLocation();
+        if (position.getY() < memory.dropStartY - 0.5) {
+            // Over the edge: gravity does the rest.
+            memory.dropTicks = 0;
+            return;
+        }
+        double dx = memory.dropX + 0.5 - position.getX();
+        double dz = memory.dropZ + 0.5 - position.getZ();
+        double length = Math.hypot(dx, dz);
+        if (length < 0.05) return;
+        Vector velocity = mob.getVelocity();
+        mob.setVelocity(new Vector(dx / length * DROP_PUSH, velocity.getY(), dz / length * DROP_PUSH));
+    }
+
+    /**
      * Gets a stuck mob up to a goal that is above it: the mob builds itself a
      * staircase of blocks. A step in front of the mob is jumped over.
      */
@@ -488,6 +665,9 @@ public final class SiegeBrain {
             }
             case BRIDGE -> {
                 if (!bridgingAllowed()) return;
+                // A goal far below is reached by jumping down, not by a bridge
+                // out of a tree top: the drop logic takes the ledge instead.
+                if (goal.getY() < position.getY() - DROP_BELOW) return;
                 if (!buildBridge(mob, goal, world, feet, fx, fz)) return;
                 memory.terrainAction = "bridge " + width + "/" + drop;
             }
@@ -572,6 +752,8 @@ public final class SiegeBrain {
      */
     private boolean buildingAllowed() {
         if (!plugin.getConfig().getBoolean("ai.building-enabled", true)) return false;
+        // A hunting mob builds itself up to a player on a roof right away.
+        if (game.hunting()) return true;
         return AbilityGate.percentOrTime(game.wave(), game.totalWaves(),
                 plugin.getConfig().getInt("ai.building-from-wave-percent", 75),
                 game.waveSeconds(),
@@ -690,9 +872,15 @@ public final class SiegeBrain {
      * Picks the player the mob hunts. The mobs do not need a line of sight:
      * a player who hides in a box has to be found and dug out anyway.
      */
-    private Player chooseTarget(Mob mob, Memory memory) {
+    private Player chooseTarget(Mob mob, Memory memory, boolean hunting) {
         double pursuit = plugin.getConfig().getDouble("ai.pursuit-radius", 32);
         double detection = plugin.getConfig().getDouble("ai.detection-radius", 24);
+        if (hunting) {
+            // A hunting mob knows where every player in the arena is.
+            double arena = 2.0 * plugin.getConfig().getInt("arena.combat-radius", 80);
+            detection = Math.max(detection, arena);
+            pursuit = Math.max(pursuit, arena);
+        }
         boolean requireLineOfSight = plugin.getConfig().getBoolean("ai.require-line-of-sight", false);
         Player current = mob.getTarget() instanceof Player player ? player : null;
         String currentId = current != null ? current.getUniqueId().toString() : null;
@@ -730,6 +918,17 @@ public final class SiegeBrain {
         String chosen = TargetPicker.pick(currentId, currentDistance, candidates,
                 detection, pursuit, requireLineOfSight);
         return chosen == null ? null : byId.get(chosen);
+    }
+
+    /**
+     * True when a hunting mob is close enough to its target to fight on its
+     * own: a melee mob next to the player, a ranged mob within shooting
+     * distance - both with a line of sight. Further away the plugin paths it.
+     */
+    private boolean engaged(Mob mob, Player target, double distance) {
+        boolean ranged = mob instanceof AbstractSkeleton || mob instanceof Pillager || mob instanceof Blaze;
+        double reach = ranged ? RANGED_ENGAGE_DISTANCE : MELEE_ENGAGE_DISTANCE;
+        return distance <= reach && mob.hasLineOfSight(target);
     }
 
     /**
@@ -971,6 +1170,15 @@ public final class SiegeBrain {
         double jumpVertical;
         /** The forward speed of the running jump. */
         double jumpHorizontal;
+        /** Ticks the mob is still pushed off its ledge. */
+        int dropTicks;
+        /** The edge cell the mob jumps down from. */
+        int dropX;
+        int dropZ;
+        /** The height the mob jumped down from. */
+        double dropStartY;
+        /** Control ticks until the mob looks for a ledge again. */
+        int dropCooldown;
         /** Ticks until the mob may jump or bridge again. */
         int terrainCooldown;
         /** The last terrain action of the mob, for the debug log. */

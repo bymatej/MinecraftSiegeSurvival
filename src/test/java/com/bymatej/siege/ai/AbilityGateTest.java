@@ -32,4 +32,23 @@ class AbilityGateTest {
     @Test void aZeroTimeGateKeepsTheAbilityLocked() {
         assertFalse(AbilityGate.percentOrTime(1, 10, 75, 3600, 0));
     }
+
+    @Test void theFirstWaveHuntsAfterAThirdOfItsTime() {
+        // 1200 seconds allotted, 33 % = 396 seconds.
+        assertFalse(AbilityGate.hunting(1, 0, 1200, 33));
+        assertFalse(AbilityGate.hunting(1, 395, 1200, 33));
+        assertTrue(AbilityGate.hunting(1, 396, 1200, 33));
+        assertTrue(AbilityGate.hunting(1, 1000, 1200, 33));
+    }
+
+    @Test void everyLaterWaveHuntsFromTheFirstSecond() {
+        assertTrue(AbilityGate.hunting(2, 0, 1200, 33));
+        assertTrue(AbilityGate.hunting(10, 0, 1200, -1));
+    }
+
+    @Test void theFirstWaveGateCanBeOpenedOrClosed() {
+        assertTrue(AbilityGate.hunting(1, 0, 1200, 0));
+        assertFalse(AbilityGate.hunting(1, 1199, 1200, -1));
+        assertFalse(AbilityGate.hunting(1, 500, 0, 33));
+    }
 }
