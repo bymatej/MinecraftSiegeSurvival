@@ -10,6 +10,7 @@ import org.bukkit.inventory.ItemStack;
 
 import java.util.*;
 import com.bymatej.siege.ai.GridRoute.Cell;
+import com.bymatej.siege.ai.GridRoute.AccessCell;
 import com.bymatej.siege.ai.GridRoute.Search;
 
 /**
@@ -79,6 +80,32 @@ public final class BreachPlanner {
         return route;
     }
 
+    /** A single bounded search across all candidate ladder entrances. Includes
+     * the start cell so standing at an entrance is a successful zero-step route. */
+    List<Location> walkRouteToAny(Mob mob, Map<AccessCell, Double> entrances, boolean openDoors) {
+        World world = mob.getWorld();
+        AccessCell start = new AccessCell(mob.getLocation().getBlockX(), mob.getLocation().getBlockY(),
+                mob.getLocation().getBlockZ());
+        List<AccessCell> path = GridRoute.searchAccess(start, entrances, MAX_STEPS, 2, MAX_VISITED, (from, to) -> {
+            if (to.y() <= world.getMinHeight() || to.y() + 2 >= world.getMaxHeight()
+                    || !world.isChunkLoaded(to.x() >> 4, to.z() >> 4)) return Double.POSITIVE_INFINITY;
+            if (!game.insideCombat(new Location(world, to.x() + .5, to.y(), to.z() + .5)))
+                return Double.POSITIVE_INFINITY;
+            // A one-block step needs room above the lower side throughout the move.
+            if (to.y() > from.y() && !world.getBlockAt(from.x(), from.y() + 2, from.z()).isPassable())
+                return Double.POSITIVE_INFINITY;
+            if (to.y() < from.y() && !world.getBlockAt(to.x(), to.y() + 2, to.z()).isPassable())
+                return Double.POSITIVE_INFINITY;
+            double cost = traverseCost(mob, new Cell(to.x(), to.z()), to.y(), false, false, openDoors);
+            return cost + Math.abs(to.y() - from.y()) * 0.5;
+        });
+        List<Location> route = new ArrayList<>();
+        for (AccessCell cell : path) {
+            route.add(new Location(world, cell.x() + .5, cell.y(), cell.z() + .5));
+        }
+        return route;
+    }
+
     private Search search(Mob mob, Location anchor, boolean desperate, boolean allowMining, boolean openDoors) {
         if (mob.getWorld() != anchor.getWorld()) return null;
         World world = mob.getWorld();
@@ -101,9 +128,16 @@ public final class BreachPlanner {
         World world = mob.getWorld();
         Block floor = world.getBlockAt(cell.x(), feetY - 1, cell.z());
         if (!floor.getType().isSolid() || floor.getType() == Material.MAGMA_BLOCK
-                || floor.getType() == Material.CACTUS || floor.getType() == Material.BEDROCK) return Double.POSITIVE_INFINITY;
+                || floor.getType() == Material.CACTUS
+                || (allowMining && floor.getType() == Material.BEDROCK)
+                || (!allowMining && hazardous(floor.getType()))) return Double.POSITIVE_INFINITY;
         Block feet = world.getBlockAt(cell.x(), feetY, cell.z());
         Block head = world.getBlockAt(cell.x(), feetY + 1, cell.z());
+        if (!allowMining) {
+            String support = floor.getType().name();
+            if (support.endsWith("_FENCE") || support.endsWith("_FENCE_GATE") || support.endsWith("_WALL")
+                    || hazardous(feet.getType()) || hazardous(head.getType())) return Double.POSITIVE_INFINITY;
+        }
         ItemStack tool = Objects.requireNonNull(mob.getEquipment()).getItemInMainHand();
         double cost = 1;
         if (!feet.isPassable()) {
@@ -138,6 +172,14 @@ public final class BreachPlanner {
     private double breakCost(Mob mob, Block block, ItemStack tool, boolean desperate) {
         double ticks = MiningPolicy.estimatedTicks(block, tool, desperate);
         return MiningTimes.searchCost(ticks);
+    }
+
+    private static boolean hazardous(Material type) {
+        return switch (type) {
+            case LAVA, FIRE, SOUL_FIRE, MAGMA_BLOCK, CACTUS, CAMPFIRE, SOUL_CAMPFIRE,
+                 SWEET_BERRY_BUSH, POWDER_SNOW, POINTED_DRIPSTONE, WITHER_ROSE, COBWEB -> true;
+            default -> false;
+        };
     }
 
     /** The block that has to be mined to continue, or null when the way is open. */

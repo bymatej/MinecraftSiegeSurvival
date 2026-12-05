@@ -45,7 +45,7 @@ public final class LadderClimb {
                             dz / distance * HORIZONTAL_SPEED)
                     : new Move(Phase.CLIMB, clamp(dx * 0.5), CLIMB_SPEED, clamp(dz * 0.5));
             case CLIMB -> mobY >= ladderTopY + 1
-                    ? new Move(Phase.STEP_OFF, 0.0, 0.0, 0.0)
+                    ? new Move(Phase.STEP_OFF, 0.0, 0.12, 0.0)
                     : new Move(Phase.CLIMB, clamp(dx * 0.5), CLIMB_SPEED, clamp(dz * 0.5));
             case STEP_OFF -> {
                 if (mobY < ladderTopY) {
@@ -57,7 +57,7 @@ public final class LadderClimb {
                 double exitDistance = Math.hypot(ex, ez);
                 yield exitDistance < 0.2
                         ? new Move(Phase.DONE, 0.0, 0.0, 0.0)
-                        : new Move(Phase.STEP_OFF, ex / exitDistance * HORIZONTAL_SPEED, 0.05,
+                        : new Move(Phase.STEP_OFF, ex / exitDistance * HORIZONTAL_SPEED, mobY < ladderTopY + 1.1 ? 0.18 : 0.05,
                                 ez / exitDistance * HORIZONTAL_SPEED);
             }
             case DONE -> new Move(Phase.DONE, 0.0, 0.0, 0.0);

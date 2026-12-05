@@ -38,6 +38,7 @@ class LadderClimbTest {
                 0.5, 71, 0.5, LADDER_X, LADDER_Z, TOP_Y, 3.5, 0.5);
         assertEquals(LadderClimb.Phase.STEP_OFF, move.phase());
         assertEquals(0.0, move.vx(), 0.0001);
+        assertTrue(move.vy() > 0, "keep lift when clearing the platform lip");
     }
 
     @Test void aMobStepsOffTowardsThePlatform() {
