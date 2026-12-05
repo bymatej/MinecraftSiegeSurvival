@@ -58,6 +58,25 @@ class ProgressTrackerTest {
         assertEquals(1, tracker.stuckTicks());
     }
 
+    @Test void aDetourThatAdvancesAlongThePathIsNotAStall() {
+        ProgressTracker tracker = new ProgressTracker();
+        tracker.resetGoal(10);
+        assertTrue(tracker.updateRoute(12, EPSILON, true));
+        assertEquals(0, tracker.stuckTicks());
+        assertEquals(12, tracker.bestDistance(), 0.0001);
+        assertFalse(tracker.updateRoute(12.1, EPSILON, false));
+        assertEquals(1, tracker.stuckTicks());
+    }
+
+    @Test void aMovingTargetDoesNotMakeAnAdvancingMobStuck() {
+        ProgressTracker tracker = new ProgressTracker();
+        tracker.resetGoal(10);
+        for (int i = 0; i < 10; i++) {
+            assertTrue(tracker.updateRoute(10 + i, EPSILON, true));
+        }
+        assertEquals(0, tracker.stuckTicks());
+    }
+
     @Test void aNewGoalStartsFromScratch() {
         ProgressTracker tracker = new ProgressTracker();
         tracker.update(60, EPSILON);

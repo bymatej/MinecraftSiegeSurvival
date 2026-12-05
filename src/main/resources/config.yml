@@ -49,10 +49,14 @@ ai:
   ladder-climbing: true # mobs climb ladders to reach an anchor that is above them
   require-line-of-sight: false # mobs hunt a player they cannot see, so a box is no safe spot
   jump-over-gaps: true # mobs jump one block gaps and one block steps
+  drop-down: true # mobs jump down from tree tops and ledges towards a player below - only where the fall does not kill them
   building-enabled: true # mobs may place blocks to bridge gaps and to build themselves up
   building-from-wave-percent: 75 # building themselves up (tower climbing) starts in the last quarter of the waves
   building-after-seconds: 300 # ...and after this many seconds into a wave as well (the same moment the enemies start glowing): a player who hides on a roof is reached anyway; 0 = only in the last quarter
   bridging-from-wave-percent: 0 # bridging a gap works from the first wave; 0 = from the start
+  hunt-first-wave-after-percent: 33 # the first wave starts normal; after this share of its allotted time (waves.max-wave-seconds) the mobs hunt. Every later wave hunts from the start. 0 = hunt from the start, -1 = never in the first wave
+  hunt-speed: 1.4 # movement speed multiplier of a hunting mob on its way to a player
+  max-route-searches-per-tick: 4 # bounded non-destructive fallback searches per half-second control tick
   desperate-after-seconds: 600 # after this many seconds in a wave a stuck mob digs through anything (even stone with bare hands); 0 = never, -1 = always
   desperate-break-factor: 2.0 # how much slower a desperate break with bare hands is
   debug-logging: false # logs what every mob is doing (goal, stuck, mining) once per second

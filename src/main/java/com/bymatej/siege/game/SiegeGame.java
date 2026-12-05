@@ -1,6 +1,7 @@
 package com.bymatej.siege.game;
 
 import com.bymatej.siege.SiegePlugin;
+import com.bymatej.siege.ai.AbilityGate;
 import com.bymatej.siege.arena.BlockJournal;
 import org.bukkit.Bukkit;
 import org.bukkit.Difficulty;
@@ -58,6 +59,7 @@ public final class SiegeGame {
     private int failedSpawnSeconds;
     private boolean chunksHeld;
     private boolean glowAnnounced;
+    private boolean huntAnnounced;
     /** True when the admin forced the mobs to glow with /siege glow. */
     private boolean forceGlow;
     /** The last known position of every living siege mob. */
@@ -203,6 +205,7 @@ public final class SiegeGame {
         wave++;
         waveSeconds = 0;
         glowAnnounced = false;
+        huntAnnounced = wave > 1; // only the switch in the first wave is announced
         // The forced glow belongs to the wave it was switched on in: the next
         // wave starts dark and glows on its own after five minutes.
         forceGlow = false;
@@ -272,6 +275,7 @@ public final class SiegeGame {
         rescueEndangeredMobs();
         extinguishMobs();
         rememberMobPositions();
+        announceHunt();
         applyLongWaveGlow();
         // A mob that left the loaded area does not tick: it neither moves
         // towards the players nor glows. Its chunk is held, so it comes back.
@@ -672,6 +676,27 @@ public final class SiegeGame {
     /** How much slower a desperate break is than a normal one. */
     public double desperateBreakFactor() {
         return Math.max(1.0, plugin.getConfig().getDouble("ai.desperate-break-factor", 2.0));
+    }
+
+    /**
+     * True when the mobs hunt the players with everything they have: every
+     * mob goes for a player anywhere in the arena, paths actively, climbs
+     * ladders and looks for non-destructive routes. From the second wave on this
+     * is always the case; the first wave turns into a hunt after
+     * {@code ai.hunt-first-wave-after-percent} of its allotted time.
+     */
+    public boolean hunting() {
+        if (state != SiegeState.WAVE) return false;
+        int timeout = Math.max(120, plugin.getConfig().getInt("waves.max-wave-seconds", 1200));
+        return AbilityGate.hunting(wave, waveSeconds, timeout,
+                plugin.getConfig().getInt("ai.hunt-first-wave-after-percent", 33));
+    }
+
+    /** Tells the players once when the first wave turns into a hunt. */
+    private void announceHunt() {
+        if (huntAnnounced || !hunting()) return;
+        huntAnnounced = true;
+        broadcast("The enemies have picked up your scent - they are coming for you!");
     }
 
     /** The seconds the current wave has been running. */

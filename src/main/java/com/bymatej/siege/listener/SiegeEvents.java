@@ -249,6 +249,11 @@ public final class SiegeEvents implements Listener {
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void targeting(EntityTargetLivingEntityEvent event) {
         if (!game.isSiegeMob(event.getEntity())) return;
+        if (event.getTarget() != null && event.getEntity() instanceof Mob mob
+                && plugin.brain() != null && plugin.brain().controlsZombieNavigation(mob)) {
+            event.setCancelled(true);
+            return;
+        }
         if (event.getTarget() instanceof Player player) {
             if (!game.alive(player.getUniqueId())) event.setCancelled(true);
         } else if (event.getTarget() != null) {
