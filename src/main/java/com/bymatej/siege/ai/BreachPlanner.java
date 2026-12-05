@@ -80,6 +80,23 @@ public final class BreachPlanner {
         return route;
     }
 
+    /**
+     * Fence recovery uses the actual player's floor, not the projection of
+     * their X/Z onto the mob's floor. Uneven ground and gates are legal.
+     */
+    List<Location> fenceRoute(Mob mob, Location goal, boolean openDoors) {
+        if (goal.getWorld() != mob.getWorld()) return List.of();
+        Location start = mob.getLocation();
+        int dx = goal.getBlockX() - start.getBlockX();
+        int dz = goal.getBlockZ() - start.getBlockZ();
+        if (Math.abs(dx) > MAX_STEPS || Math.abs(dz) > MAX_STEPS
+                || Math.abs(goal.getBlockY() - start.getBlockY()) > 2) return List.of();
+        AccessCell target = new AccessCell(goal.getBlockX(), goal.getBlockY(), goal.getBlockZ());
+        List<Location> route = walkRouteToAny(mob, Map.of(target, 0.0), openDoors);
+        // The first cell is the mob's current position, not a detour.
+        return route.size() > 1 ? new ArrayList<>(route.subList(1, route.size())) : List.of();
+    }
+
     /** A single bounded search across all candidate ladder entrances. Includes
      * the start cell so standing at an entrance is a successful zero-step route. */
     List<Location> walkRouteToAny(Mob mob, Map<AccessCell, Double> entrances, boolean openDoors) {

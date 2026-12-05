@@ -90,6 +90,22 @@ class GridRouteTest {
         assertEquals(entrance, route.getLast());
     }
 
+    @Test void sameFloorFenceDetourCanUseAGateOnRaisedGround() {
+        var start = new GridRoute.AccessCell(-2, 0, 0);
+        var gate = new GridRoute.AccessCell(0, 1, 4);
+        var target = new GridRoute.AccessCell(2, 0, 0);
+        var route = GridRoute.searchAccess(start, java.util.Map.of(target, 0.0), 16, 2, 800,
+                (from, to) -> {
+                    int ground = to.z() >= 3 ? 1 : 0;
+                    if (to.y() != ground) return Double.POSITIVE_INFINITY;
+                    if (to.x() == 0) return to.equals(gate) ? 1.5 : Double.POSITIVE_INFINITY;
+                    return 1 + Math.abs(to.y() - from.y()) * 0.5;
+                });
+        assertFalse(route.isEmpty());
+        assertTrue(route.contains(gate));
+        assertEquals(target, route.getLast());
+    }
+
     @Test void cannotInventATwoBlockStepToReachALadder() {
         var start = new GridRoute.AccessCell(0, 0, 0);
         var entrance = new GridRoute.AccessCell(1, 2, 0);
