@@ -27,6 +27,15 @@ public final class ProgressTracker {
         return false;
     }
 
+    /** Route progress may temporarily increase the straight-line goal distance. */
+    public boolean updateRoute(double distance, double epsilon, boolean advancingAlongPath) {
+        if (advancingAlongPath) {
+            resetGoal(distance);
+            return true;
+        }
+        return update(distance, epsilon);
+    }
+
     /** Control ticks without progress. */
     public int stuckTicks() {
         return stuckTicks;

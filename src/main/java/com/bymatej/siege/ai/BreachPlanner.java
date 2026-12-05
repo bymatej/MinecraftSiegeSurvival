@@ -9,6 +9,8 @@ import org.bukkit.entity.Mob;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.*;
+import com.bymatej.siege.ai.GridRoute.Cell;
+import com.bymatej.siege.ai.GridRoute.Search;
 
 /**
  * Bounded, ground-level A* route around simple walls and through tool-compatible
@@ -24,11 +26,8 @@ public final class BreachPlanner {
      * gives up before it ever tries to break through it.
      */
     private static final int MAX_VISITED = 800;
-    private static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 
     public record Plan(Location standHere, Block breakThis) { }
-    private record Cell(int x, int z) { }
-    private record Candidate(Cell cell, double cost, double estimated) { }
 
     private final SiegeGame game;
 
@@ -45,48 +44,12 @@ public final class BreachPlanner {
      *                  counts as a way out as well
      */
     public Plan find(Mob mob, Location anchor, boolean desperate) {
-        if (mob.getWorld() != anchor.getWorld()) return null;
+        Search search = search(mob, anchor, desperate, true, true);
+        if (search == null) return null;
+        List<Cell> path = search.path();
         World world = mob.getWorld();
         int floorY = mob.getLocation().getBlockY();
-        Cell start = new Cell(mob.getLocation().getBlockX(), mob.getLocation().getBlockZ());
-        int targetX = anchor.getBlockX(), targetZ = anchor.getBlockZ();
-        Cell target = new Cell(
-                start.x() + Math.max(-MAX_STEPS, Math.min(MAX_STEPS, targetX - start.x())),
-                start.z() + Math.max(-MAX_STEPS, Math.min(MAX_STEPS, targetZ - start.z())));
-        PriorityQueue<Candidate> open = new PriorityQueue<>(Comparator.comparingDouble(Candidate::estimated));
-        Map<Cell, Double> score = new HashMap<>();
-        Map<Cell, Cell> previous = new HashMap<>();
-        score.put(start, 0d);
-        open.add(new Candidate(start, 0, heuristic(start, target)));
-        Cell best = start;
-        int visited = 0;
-        while (!open.isEmpty() && visited++ < MAX_VISITED) {
-            Candidate node = open.poll();
-            if (node.cost() > score.getOrDefault(node.cell(), Double.POSITIVE_INFINITY)) continue;
-            Cell here = node.cell();
-            if (heuristic(here, target) < heuristic(best, target)) best = here;
-            if (here.equals(target)) { best = here; break; }
-            for (int[] direction : DIRS) {
-                Cell next = new Cell(here.x() + direction[0], here.z() + direction[1]);
-                if (Math.abs(next.x() - start.x()) > MAX_STEPS
-                        || Math.abs(next.z() - start.z()) > MAX_STEPS
-                        || !world.isChunkLoaded(next.x() >> 4, next.z() >> 4)) continue;
-                double cost = traverseCost(mob, next, floorY, desperate);
-                if (!Double.isFinite(cost)) continue;
-                double tentative = node.cost() + cost;
-                if (tentative >= score.getOrDefault(next, Double.POSITIVE_INFINITY)) continue;
-                score.put(next, tentative);
-                previous.put(next, here);
-                open.add(new Candidate(next, tentative, tentative + heuristic(next, target)));
-            }
-        }
-        if (best.equals(start)) return null;
-        List<Cell> path = new ArrayList<>();
-        for (Cell cell = best; cell != null; cell = previous.get(cell)) {
-            path.add(cell);
-            if (cell.equals(start)) break;
-        }
-        Collections.reverse(path);
+        Cell start = path.getFirst();
         // Walk to the next reachable segment; stop at the first mined obstruction.
         Cell preceding = start;
         for (int i = 1; i < path.size(); i++) {
@@ -98,12 +61,43 @@ public final class BreachPlanner {
                 return new Plan(new Location(world, preceding.x() + .5, floorY, preceding.z() + .5), obstacle);
             }
             preceding = cell;
-            if (i >= 4) break; // small waypoint to allow vanilla collision/pathfinding to adjust
+            if (i >= 4) break;
         }
         return new Plan(new Location(world, preceding.x() + .5, floorY, preceding.z() + .5), null);
     }
 
-    private double traverseCost(Mob mob, Cell cell, int feetY, boolean desperate) {
+    /** A complete same-height, non-destructive route, including closed openable gates. */
+    public List<Location> walkRoute(Mob mob, Location goal, boolean openDoors) {
+        Search search = search(mob, goal, false, false, openDoors);
+        if (search == null || !search.reached()) return List.of();
+        int y = mob.getLocation().getBlockY();
+        List<Location> route = new ArrayList<>();
+        for (int i = 1; i < search.path().size(); i++) {
+            Cell cell = search.path().get(i);
+            route.add(new Location(mob.getWorld(), cell.x() + .5, y, cell.z() + .5));
+        }
+        return route;
+    }
+
+    private Search search(Mob mob, Location anchor, boolean desperate, boolean allowMining, boolean openDoors) {
+        if (mob.getWorld() != anchor.getWorld()) return null;
+        World world = mob.getWorld();
+        int floorY = mob.getLocation().getBlockY();
+        Cell start = new Cell(mob.getLocation().getBlockX(), mob.getLocation().getBlockZ());
+        int targetX = anchor.getBlockX(), targetZ = anchor.getBlockZ();
+        Cell target = new Cell(
+                start.x() + Math.max(-MAX_STEPS, Math.min(MAX_STEPS, targetX - start.x())),
+                start.z() + Math.max(-MAX_STEPS, Math.min(MAX_STEPS, targetZ - start.z())));
+        return GridRoute.search(start, target, MAX_STEPS, MAX_VISITED, next -> {
+            if (!world.isChunkLoaded(next.x() >> 4, next.z() >> 4)) return Double.POSITIVE_INFINITY;
+            if (!allowMining && !game.insideCombat(new Location(world, next.x() + .5, floorY, next.z() + .5)))
+                return Double.POSITIVE_INFINITY;
+            return traverseCost(mob, next, floorY, desperate, allowMining, openDoors);
+        });
+    }
+
+    private double traverseCost(Mob mob, Cell cell, int feetY, boolean desperate,
+                                boolean allowMining, boolean openDoors) {
         World world = mob.getWorld();
         Block floor = world.getBlockAt(cell.x(), feetY - 1, cell.z());
         if (!floor.getType().isSolid() || floor.getType() == Material.MAGMA_BLOCK
@@ -115,19 +109,19 @@ public final class BreachPlanner {
         if (!feet.isPassable()) {
             // A closed door is opened, not broken - even a mob without a tool
             // walks through it.
-            if (MiningPolicy.canOpen(feet)) {
+            if (MiningPolicy.canOpen(feet) && (allowMining || (openDoors && game.insideDestruction(feet.getLocation())))) {
                 cost += 0.5;
             } else {
-                if (!MiningPolicy.mayBreak(mob, feet, desperate) || !game.insideDestruction(feet.getLocation()))
+                if (!allowMining || !MiningPolicy.mayBreak(mob, feet, desperate) || !game.insideDestruction(feet.getLocation()))
                     return Double.POSITIVE_INFINITY;
                 cost += breakCost(mob, feet, tool, desperate);
             }
         }
         if (!head.isPassable()) {
-            if (MiningPolicy.canOpen(head)) {
+            if (MiningPolicy.canOpen(head) && (allowMining || (openDoors && game.insideDestruction(head.getLocation())))) {
                 cost += 0.5;
             } else {
-                if (!MiningPolicy.mayBreak(mob, head, desperate) || !game.insideDestruction(head.getLocation()))
+                if (!allowMining || !MiningPolicy.mayBreak(mob, head, desperate) || !game.insideDestruction(head.getLocation()))
                     return Double.POSITIVE_INFINITY;
                 cost += breakCost(mob, head, tool, desperate);
             }
@@ -154,7 +148,4 @@ public final class BreachPlanner {
         return head.isPassable() || MiningPolicy.canOpen(head) ? null : head;
     }
 
-    private static double heuristic(Cell a, Cell b) {
-        return Math.abs(a.x() - b.x()) + Math.abs(a.z() - b.z());
-    }
 }

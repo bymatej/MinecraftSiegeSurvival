@@ -681,7 +681,7 @@ public final class SiegeGame {
     /**
      * True when the mobs hunt the players with everything they have: every
      * mob goes for a player anywhere in the arena, paths actively, climbs
-     * ladders and builds itself up right away. From the second wave on this
+     * ladders and looks for non-destructive routes. From the second wave on this
      * is always the case; the first wave turns into a hunt after
      * {@code ai.hunt-first-wave-after-percent} of its allotted time.
      */

@@ -50,8 +50,8 @@ public final class SiegeBrain {
     private static final int STUCK_TICKS = 8;
     /** The same for a hunting mob: it gives up on the walk sooner. */
     private static final int HUNT_STUCK_TICKS = 4;
-    /** A hunting melee mob closer than this, with a line of sight, fights on its own. */
-    private static final double MELEE_ENGAGE_DISTANCE = 3.0;
+    /** A hunting melee mob closer than this, with a clear approach, fights on its own. */
+    private static final double MELEE_ENGAGE_DISTANCE = 2.0;
     /** A hunting ranged mob closer than this, with a line of sight, shoots on its own. */
     private static final double RANGED_ENGAGE_DISTANCE = 12.0;
     /** A goal this far below the mob makes it look for a ledge to jump down. */
@@ -61,11 +61,16 @@ public final class SiegeBrain {
     /** Extra blocks added to a fall: the push off the edge adds a little height. */
     private static final double DROP_PADDING = 0.5;
     /** Ticks a mob is pushed off its ledge before the attempt is given up. */
-    private static final int DROP_TICKS = 30;
+    private static final int DROP_TICKS = 70;
     /** Control ticks between two searches for a ledge that came up empty. */
     private static final int DROP_COOLDOWN = 4;
     /** The sideways speed that pushes a mob off its ledge. */
     private static final double DROP_PUSH = 0.22;
+    private static final int ROUTE_RETRY_TICKS = 8;
+    private static final int MAX_ROUTE_TICKS = 60;
+    private static final int MAX_PATH_REQUESTS = 12;
+    private static final int LADDER_RETRY_TICKS = 10;
+    private static final double FENCE_JUMP_VELOCITY = 0.65;
     /** Ticks a ladder climb may take before the mob gives up and walks on. */
     private static final int CLIMB_TIMEOUT_TICKS = 200;
     /** Ticks a mob may spend building itself up before it gives up. */
@@ -94,6 +99,7 @@ public final class SiegeBrain {
     private final Map<UUID, Memory> memories = new HashMap<>();
     /** The claim plugin that already produced a warning, to log it only once. */
     private String warnedProtection;
+    private int pathOffset;
 
     public SiegeBrain(SiegePlugin plugin, SiegeGame game) {
         this.plugin = plugin;
@@ -118,7 +124,15 @@ public final class SiegeBrain {
         boolean hunting = game.hunting();
         double huntSpeed = Math.max(0.1, plugin.getConfig().getDouble("ai.hunt-speed", 1.4));
         int stuckLimit = hunting ? HUNT_STUCK_TICKS : STUCK_TICKS;
-        for (UUID id : active) {
+        int pathRequests = MAX_PATH_REQUESTS;
+        int routeSearches = Math.max(1, plugin.getConfig().getInt("ai.max-route-searches-per-tick", 4));
+        // Rotate the starting mob so the same mobs cannot consume every search slot.
+        List<UUID> ordered = new ArrayList<>(active);
+        ordered.sort(Comparator.naturalOrder());
+        if (!ordered.isEmpty()) {
+            Collections.rotate(ordered, -Math.floorMod(pathOffset++, ordered.size()));
+        }
+        for (UUID id : ordered) {
             Entity entity = Bukkit.getEntity(id);
             if (!(entity instanceof Mob mob) || !mob.isValid() || mob.isDead()) continue;
             if (mob.getWorld() != anchor.getWorld()) continue;
@@ -136,11 +150,33 @@ public final class SiegeBrain {
                 memory.breakTarget = null;
                 memory.breakTicks = 0;
                 memory.breaching = false;
+                memory.route.clear();
+                memory.routeTarget = null;
+                memory.lastPathPoint = null;
+                memory.lastPathGoal = null;
+                memory.lastPosition = null;
+                memory.routeCooldown = 0;
+                memory.engaged = false;
+            } else if (hunting) {
+                Location position = mob.getLocation();
+                Pathfinder.PathResult path = mob.getPathfinder().getCurrentPath();
+                Location next = path == null ? null : path.getNextPoint();
+                boolean moving = memory.lastPosition != null
+                        && position.distanceSquared(memory.lastPosition) >= 0.09;
+                boolean advancing = moving && next != null && memory.lastPathPoint != null
+                        && (!next.equals(memory.lastPathPoint)
+                            || position.distanceSquared(next) + 0.04 < memory.lastPosition.distanceSquared(next));
+                memory.progress.updateRoute(distance, PROGRESS_EPSILON, advancing);
             } else {
                 memory.progress.update(distance, PROGRESS_EPSILON);
             }
+            memory.lastPosition = mob.getLocation();
+            Pathfinder.PathResult currentPath = mob.getPathfinder().getCurrentPath();
+            memory.lastPathPoint = currentPath == null ? null : currentPath.getNextPoint();
+            if (memory.routeCooldown > 0) memory.routeCooldown--;
+            if (memory.climbCooldown > 0) memory.climbCooldown--;
             if (target != null) {
-                mob.setTarget(target);
+                if (!target.equals(mob.getTarget())) mob.setTarget(target);
                 // A mob on a ladder climbs to the top before it fights: letting
                 // go halfway drops it back to the ground below the player.
                 raiseShield(mob, true, target.getLocation().distanceSquared(mob.getLocation()));
@@ -155,7 +191,14 @@ public final class SiegeBrain {
             // This also runs while the mob climbs a ladder: a trapdoor over the
             // ladder hole would otherwise stop the climb for good, because the
             // mob cannot get its head through it.
-            if (plugin.getConfig().getBoolean("ai.door-opening", true) && openNearbyDoor(mob, goal)) {
+            if (!memory.route.isEmpty() && memory.routeTarget != null
+                    && memory.routeTarget.distanceSquared(goal) > 16.0) {
+                memory.route.clear();
+                memory.routeTarget = null;
+                memory.routeCooldown = 0;
+            }
+            Location routeGoal = memory.route.isEmpty() ? goal : memory.route.peekFirst();
+            if (plugin.getConfig().getBoolean("ai.door-opening", true) && openNearbyDoor(mob, routeGoal)) {
                 memory.progress.reset();
                 continue;
             }
@@ -165,42 +208,110 @@ public final class SiegeBrain {
                 memory.progress.reset();
                 continue;
             }
+            // Let ranged mobs fight rather than interpreting a shooting position as a stall.
+            memory.engaged = hunting && target != null && engaged(mob, target, distance);
+            if (memory.engaged) {
+                memory.route.clear();
+                memory.breakTarget = null;
+                memory.breakTicks = 0;
+                memory.breaching = false;
+                memory.progress.resetGoal(distance);
+                continue;
+            }
+            // Follow an alternative route until it is completed, invalidated, or stalled.
+            if (hunting && !memory.route.isEmpty()) {
+                while (!memory.route.isEmpty()
+                        && mob.getLocation().distanceSquared(memory.route.peekFirst()) < 0.64) {
+                    memory.route.removeFirst();
+                    memory.progress.resetGoal(distance);
+                    memory.pathTick = 2;
+                }
+                if (memory.route.isEmpty()) {
+                    memory.climbCooldown = 0;
+                    memory.lastPathGoal = null;
+                }
+                if (!memory.route.isEmpty() && ++memory.routeTicks < MAX_ROUTE_TICKS
+                        && memory.progress.stuckTicks() < stuckLimit) {
+                    if (pathRequests > 0 && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 2)) {
+                        mob.getPathfinder().moveTo(memory.route.peekFirst(), huntSpeed);
+                        pathRequests--;
+                        memory.pathTick = 0;
+                    }
+                    continue;
+                }
+                if (!memory.route.isEmpty()) memory.routeCooldown = ROUTE_RETRY_TICKS;
+                memory.route.clear();
+            }
             // A mob on a tree top or a ledge above its goal jumps down - but
             // only where the fall does not kill it.
             if (memory.dropCooldown > 0) {
                 memory.dropCooldown--;
-            } else if (shouldDescend(mob, goal, memory, stuckLimit)) {
+            } else if (hunting && shouldDescend(mob, goal, memory, stuckLimit)) {
                 if (startDrop(mob, goal, memory)) {
                     memory.progress.reset();
                     continue;
                 }
                 memory.dropCooldown = DROP_COOLDOWN;
             }
-            if (target == null && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 4)) {
-                mob.getPathfinder().moveTo(goal, pathSpeed);
-                memory.pathTick = 0;
-            }
-            // A hunting mob does not wait for its own AI: the plugin paths it
-            // to the player until it is close enough to fight on its own.
-            if (target != null && hunting && !engaged(mob, target, distance)
-                    && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 2)) {
-                mob.getPathfinder().moveTo(goal, huntSpeed);
-                memory.pathTick = 0;
-            }
-            // A mob that is stuck does not get anywhere on its own: the plugin
-            // paths it to the player itself.
-            if (target != null && memory.progress.stuckTicks() >= stuckLimit) {
+            boolean stalled = memory.progress.stuckTicks() >= stuckLimit;
+            // Do not discard a valid native path every second: only refresh when the
+            // destination moved, the path ended, or progress actually stalled.
+            Location finalPoint = currentPath == null ? null : currentPath.getFinalPoint();
+            boolean goalMoved = memory.lastPathGoal == null
+                    || memory.lastPathGoal.distanceSquared(goal) > 4.0;
+            int retry = 2;
+            if (!hunting) {
+                // Preserve main's pre-hunt pursuit policy.
+                if (target == null && (!mob.getPathfinder().hasPath() || ++memory.pathTick >= 4)) {
+                    mob.getPathfinder().moveTo(goal, pathSpeed);
+                    memory.pathTick = 0;
+                } else if (target != null && stalled) {
+                    mob.getPathfinder().moveTo(goal, pathSpeed);
+                }
+            } else if (pathRequests > 0 && ++memory.pathTick >= retry
+                    && (finalPoint == null || goalMoved || stalled)) {
                 mob.getPathfinder().moveTo(goal, hunting ? huntSpeed : pathSpeed);
+                memory.lastPathGoal = goal.clone();
+                memory.pathTick = 0;
+                pathRequests--;
+            }
+            // Search for a walkable detour before jumping, pillaring or mining.
+            // Closed wooden doors/gates are traversable nodes in this search.
+            if (hunting && target != null && (stalled || pathBlocked(mob))
+                    && memory.routeCooldown == 0
+                    && Math.abs(goal.getY() - mob.getLocation().getY()) <= 1.0) {
+                if (routeSearches == 0) continue; // wait for a fair search slot before breaching
+                routeSearches--;
+                memory.routeCooldown = ROUTE_RETRY_TICKS;
+                List<Location> route = planner.walkRoute(mob, goal,
+                        plugin.getConfig().getBoolean("ai.door-opening", true));
+                if (!route.isEmpty()) {
+                    memory.route.addAll(route);
+                    memory.routeTarget = goal.clone();
+                    memory.routeTicks = 0;
+                    memory.breaching = false;
+                    memory.breakTarget = null;
+                    memory.breakTicks = 0;
+                    memory.progress.resetGoal(distance);
+                    mob.getPathfinder().stopPathfinding();
+                    memory.pathTick = 2;
+                    continue;
+                }
             }
             // Paper's A* does not climb, so a ladder is the way up and the
             // plugin steers the mob up the ladder itself. A hunting mob takes
             // a ladder next to it as soon as its goal is above it.
             if (plugin.getConfig().getBoolean("ai.ladder-climbing", true)
-                    && (memory.progress.stuckTicks() >= stuckLimit || pathBlocked(mob)
-                        || (hunting && goal.getY() > mob.getLocation().getY() + 1.5))
-                    && startClimb(mob, goal, memory)) {
-                memory.progress.reset();
-                continue;
+                    && memory.climbCooldown == 0
+                    && (stalled || pathBlocked(mob)
+                        || (hunting && goal.getY() > mob.getLocation().getY() + 1.5))) {
+                if (hunting && routeSearches == 0) continue;
+                if (hunting) routeSearches--;
+                memory.climbCooldown = LADDER_RETRY_TICKS;
+                if (startClimb(mob, goal, memory)) {
+                    memory.progress.resetGoal(distance);
+                    continue;
+                }
             }
             // The ground in front of a stuck mob: a step up, a gap or a bridge.
             if (memory.progress.stuckTicks() >= stuckLimit && handleTerrain(mob, goal, memory)) {
@@ -248,9 +359,14 @@ public final class SiegeBrain {
                             && plan.standHere().distanceSquared(mob.getLocation()) > 1) {
                         // A way around was found: no need to break anything.
                         memory.breaching = false;
-                        if (target == null) {
-                            // No player to hunt: the planner is the way around the obstacle.
-                            mob.getPathfinder().moveTo(plan.standHere(), 1.0);
+                        if (target == null || hunting) {
+                            mob.getPathfinder().moveTo(plan.standHere(), hunting ? huntSpeed : 1.0);
+                            if (hunting) {
+                                memory.route.add(plan.standHere());
+                                memory.routeTarget = goal.clone();
+                                memory.routeTicks = 0;
+                                memory.progress.resetGoal(distance);
+                            }
                         }
                     }
                 }
@@ -282,6 +398,7 @@ public final class SiegeBrain {
                 continue;
             }
             Location goal = goal(mob, anchor);
+            if (!memory.route.isEmpty()) goal = memory.route.peekFirst();
             if (memory.ladder != null) {
                 driveClimb(mob, goal, memory);
                 continue;
@@ -299,14 +416,15 @@ public final class SiegeBrain {
                 if (mob.isOnGround()) {
                     // The mob's own AI cancelled the jump: try again.
                     mob.getPathfinder().stopPathfinding();
-                    jump(mob, goal, memory.jumpVertical, memory.jumpHorizontal);
+                    jump(mob, memory.jumpGoal == null ? goal : memory.jumpGoal,
+                            memory.jumpVertical, memory.jumpHorizontal);
                 }
                 continue;
             }
             // The ground in front of the mob: a hole has to be jumped or
             // bridged before the mob walks into it. This runs every tick,
             // because a mob walks several blocks between two control ticks.
-            handleGround(mob, goal, memory);
+            if (!memory.engaged && memory.route.isEmpty()) handleGround(mob, goal, memory);
         }
     }
 
@@ -335,21 +453,33 @@ public final class SiegeBrain {
         Block best = null;
         int bestTop = 0;
         int bestScore = Integer.MAX_VALUE;
-        for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -2; dz <= 2; dz++) {
+        int range = game.hunting() ? 6 : 2;
+        for (int dx = -range; dx <= range; dx++) {
+            for (int dz = -range; dz <= range; dz++) {
                 int x = mx + dx, z = mz + dz;
                 int horizontal = Math.abs(dx) + Math.abs(dz);
-                if (horizontal > 2) continue;
+                if (horizontal > range) continue;
                 int low = Integer.MAX_VALUE;
                 int high = Integer.MIN_VALUE;
-                for (int y = feet - 2; y <= anchorY; y++) {
-                    if (world.getBlockAt(x, y, z).getType() != Material.LADDER) continue;
-                    if (low == Integer.MAX_VALUE) low = y;
-                    high = y;
+                if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
+                // A nearby base is necessary; avoid scanning tall columns that have no ladder.
+                if (world.getBlockAt(x, feet, z).getType() != Material.LADDER
+                        && world.getBlockAt(x, feet + 1, z).getType() != Material.LADDER) continue;
+                for (int y = Math.max(world.getMinHeight(), feet - 2);
+                        y <= Math.min(world.getMaxHeight() - 1, anchorY); y++) {
+                    if (world.getBlockAt(x, y, z).getType() == Material.LADDER) {
+                        if (low == Integer.MAX_VALUE) low = y;
+                        high = y;
+                    } else if (low != Integer.MAX_VALUE) {
+                        break; // a disconnected ladder is not a continuous climb
+                    }
                 }
                 if (low == Integer.MAX_VALUE) continue;
                 if (low > feet + 1) continue; // the mob cannot reach the run
                 if (high < anchorY - 2) continue; // the run does not lead to the goal
+                if (!walkable(world, x, feet, z)) continue;
+                Location platform = exitPoint(world, world.getBlockAt(x, low, z).getLocation(), high, anchor);
+                if (platform == null || !game.insideCombat(platform)) continue;
                 int score = horizontal * 16 + Math.abs(anchorY - high);
                 if (score < bestScore) {
                     bestScore = score;
@@ -360,7 +490,42 @@ public final class SiegeBrain {
         }
         if (best == null) return false;
         Location column = best.getLocation().add(0.5, 0, 0.5);
-        if (game.outside(column)) return false; // a mob never leaves the arena
+        // Approach a distant ladder by a supported non-destructive route first.
+        double approach = Math.hypot(column.getX() - position.getX(), column.getZ() - position.getZ());
+        if (game.hunting() && approach > 2.0) {
+            Location nearest = null;
+            double nearestDistance = Double.MAX_VALUE;
+            for (BlockFace face : new BlockFace[]{BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST}) {
+                int x = column.getBlockX() + face.getModX();
+                int z = column.getBlockZ() + face.getModZ();
+                if (!walkable(world, x, feet, z)) continue;
+                if (!world.getBlockAt(x, feet - 1, z).getType().isSolid()) continue;
+                Location candidate = new Location(world, x + .5, feet, z + .5);
+                double distance = position.distanceSquared(candidate);
+                if (distance < nearestDistance) {
+                    nearestDistance = distance;
+                    nearest = candidate;
+                }
+            }
+            if (nearest == null) return false;
+            List<Location> route = planner.walkRoute(mob, nearest,
+                    plugin.getConfig().getBoolean("ai.door-opening", true));
+            if (route.isEmpty()) return false;
+            memory.route.addAll(route);
+            memory.routeTarget = anchor.clone();
+            memory.routeTicks = 0;
+            memory.pathTick = 2;
+            mob.getPathfinder().stopPathfinding();
+            return true;
+        }
+        // Reject an obstructed direct approach instead of pushing into a wall.
+        for (double d = 0.25; d < approach; d += 0.25) {
+            double fraction = d / approach;
+            int x = (int) Math.floor(position.getX() + (column.getX() - position.getX()) * fraction);
+            int z = (int) Math.floor(position.getZ() + (column.getZ() - position.getZ()) * fraction);
+            if (!walkable(world, x, feet, z)) return false;
+        }
+        if (!game.insideCombat(column)) return false; // a mob never leaves the combat arena
         memory.ladder = best.getLocation();
         memory.ladderTopY = bestTop;
         memory.climbPhase = LadderClimb.Phase.APPROACH;
@@ -383,7 +548,8 @@ public final class SiegeBrain {
             Block floor = world.getBlockAt(ladder.getBlockX() + face.getModX(), topY,
                     ladder.getBlockZ() + face.getModZ());
             Block above = floor.getRelative(BlockFace.UP);
-            if (!floor.getType().isSolid() || !above.isPassable()) continue;
+            if (!floor.getType().isSolid() || dangerous(floor.getType())
+                    || !walkable(world, above.getX(), above.getY(), above.getZ())) continue;
             Location candidate = above.getLocation().add(0.5, 0, 0.5);
             double distance = Math.hypot(candidate.getX() - anchor.getX(), candidate.getZ() - anchor.getZ());
             if (distance < bestDistance) {
@@ -391,8 +557,8 @@ public final class SiegeBrain {
                 best = candidate;
             }
         }
-        // Without a platform the mob steps off towards the goal.
-        return best != null ? best : anchor.clone();
+        // Do not step off into unsupported space.
+        return best;
     }
 
     /** Drives one climbing mob: up the ladder and onto the platform at its top. */
@@ -406,6 +572,7 @@ public final class SiegeBrain {
         if (memory.climbTicks > CLIMB_TIMEOUT_TICKS) {
             memory.ladder = null;
             memory.climbPhase = null;
+            memory.climbCooldown = LADDER_RETRY_TICKS * 2;
             return;
         }
         if (memory.climbPhase == null) memory.climbPhase = LadderClimb.Phase.APPROACH;
@@ -476,19 +643,33 @@ public final class SiegeBrain {
         int minY = world.getMinHeight();
         List<FallRisk.Landing> landings = new ArrayList<>();
         List<int[]> cells = new ArrayList<>();
-        for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -2; dz <= 2; dz++) {
+        for (int dx = -5; dx <= 5; dx++) {
+            for (int dz = -5; dz <= 5; dz++) {
+                if (Math.abs(dx) + Math.abs(dz) > 5) continue;
                 if (dx == 0 && dz == 0) continue;
                 int x = mx + dx, z = mz + dz;
                 // The mob has to get to the edge: the cell and the one on the
                 // way to it must be free at feet and head height.
-                if (!walkable(world, x, feet, z)) continue;
-                int wx = mx + Integer.signum(dx), wz = mz + Integer.signum(dz);
-                if (!walkable(world, wx, feet, wz)) continue;
-                if (!world.getBlockAt(x, feet - 1, z).isPassable()) continue; // no edge here
+                if (!world.isChunkLoaded(x >> 4, z >> 4) || !walkable(world, x, feet, z)) continue;
+                // Validate the approach and require that the selected cell is the
+                // first unsupported cell; otherwise we might fall before reaching it.
+                double tx = x + 0.5 - position.getX(), tz = z + 0.5 - position.getZ();
+                double length = Math.hypot(tx, tz);
+                boolean clear = true;
+                for (double d = 0.25; d < length; d += 0.25) {
+                    int ax = (int) Math.floor(position.getX() + tx * d / length);
+                    int az = (int) Math.floor(position.getZ() + tz * d / length);
+                    if (!walkable(world, ax, feet, az)
+                            || ((ax != x || az != z)
+                                && world.getBlockAt(ax, feet - 1, az).isPassable())) {
+                        clear = false;
+                        break;
+                    }
+                }
+                if (!clear || !world.getBlockAt(x, feet - 1, z).isPassable()) continue;
                 FallRisk.Landing landing = landing(world, x, feet, z, minY, goal);
-                if (landing == null) continue;
-                if (game.outside(new Location(world, x + 0.5, feet, z + 0.5))) continue;
+                if (landing == null || landing.goalDistance() >= goalDistance(mx, feet, mz, goal)) continue;
+                if (!game.insideCombat(new Location(world, x + 0.5, feet, z + 0.5))) continue;
                 landings.add(landing);
                 cells.add(new int[]{x, z});
             }
@@ -501,6 +682,7 @@ public final class SiegeBrain {
         memory.dropZ = cells.get(chosen)[1];
         memory.dropStartY = position.getY();
         memory.dropTicks = DROP_TICKS;
+        memory.dropCooldown = DROP_COOLDOWN;
         memory.terrainAction = "drop " + (int) Math.round(landings.get(chosen).fall());
         mob.getPathfinder().stopPathfinding();
         return true;
@@ -508,9 +690,12 @@ public final class SiegeBrain {
 
     /** True when a mob fits into the cell: feet and head are free and not lava. */
     private boolean walkable(World world, int x, int feet, int z) {
+        if (feet < world.getMinHeight() || feet + 1 >= world.getMaxHeight()
+                || !world.isChunkLoaded(x >> 4, z >> 4)) return false;
         Block low = world.getBlockAt(x, feet, z);
         Block high = world.getBlockAt(x, feet + 1, z);
-        return low.isPassable() && high.isPassable()
+        return (low.isPassable() || low.getType() == Material.LADDER)
+                && (high.isPassable() || high.getType() == Material.LADDER)
                 && !dangerous(low.getType()) && !dangerous(high.getType());
     }
 
@@ -559,14 +744,24 @@ public final class SiegeBrain {
         memory.dropTicks--;
         Location position = mob.getLocation();
         if (position.getY() < memory.dropStartY - 0.5) {
-            // Over the edge: gravity does the rest.
-            memory.dropTicks = 0;
+            // Brake horizontal drift over the checked landing column, rather
+            // than letting momentum carry the mob beyond it.
+            if (mob.isOnGround()) {
+                memory.dropTicks = 0;
+                return;
+            }
+            mob.getPathfinder().stopPathfinding();
+            double dx = memory.dropX + 0.5 - position.getX();
+            double dz = memory.dropZ + 0.5 - position.getZ();
+            mob.setVelocity(new Vector(Math.max(-DROP_PUSH, Math.min(DROP_PUSH, dx * 0.35)),
+                    mob.getVelocity().getY(), Math.max(-DROP_PUSH, Math.min(DROP_PUSH, dz * 0.35))));
             return;
         }
         double dx = memory.dropX + 0.5 - position.getX();
         double dz = memory.dropZ + 0.5 - position.getZ();
         double length = Math.hypot(dx, dz);
         if (length < 0.05) return;
+        mob.getPathfinder().stopPathfinding();
         Vector velocity = mob.getVelocity();
         mob.setVelocity(new Vector(dx / length * DROP_PUSH, velocity.getY(), dz / length * DROP_PUSH));
     }
@@ -601,6 +796,17 @@ public final class SiegeBrain {
                 && !world.getBlockAt(fx, feet + 1, fz).isPassable()) return false;
         // A step up in front of the mob: the mob jumps over it.
         if (!world.getBlockAt(fx, feet, fz).isPassable()) {
+            Block front = world.getBlockAt(fx, feet, fz);
+            if (game.hunting() && Tag.FENCES.isTagged(front.getType())) {
+                if (memory.routeCooldown > 0 && fenceLandingClear(world, fx, feet, fz, stepX, stepZ)) {
+                    startJump(mob, new Location(world, fx + stepX + 0.5, feet, fz + stepZ + 0.5),
+                            memory, FENCE_JUMP_VELOCITY, 0.30);
+                    memory.terrainAction = "fence jump";
+                    return true;
+                }
+                return false;
+            }
+            if (game.hunting() && MiningPolicy.canOpen(front)) return false;
             startJump(mob, goal, memory, JUMP_VELOCITY, 0.15);
             return true;
         }
@@ -641,10 +847,25 @@ public final class SiegeBrain {
         Block above = world.getBlockAt(fx, feet + 1, fz);
         // A wall in front of the mob: the miner breaks it.
         if (!front.isPassable() && !above.isPassable()) return;
+        // Prefer an existing route/entrance before jumping a fence. A closed
+        // gate is opened by the control tick, not treated as a fence to jump.
+        if (game.hunting() && Tag.FENCES.isTagged(front.getType())) {
+            if (memory.route.isEmpty() && memory.routeCooldown > 0
+                    && memory.progress.stuckTicks() >= HUNT_STUCK_TICKS
+                    && plugin.getConfig().getBoolean("ai.jump-over-gaps", true)
+                    && fenceLandingClear(world, fx, feet, fz, stepX, stepZ)) {
+                startJump(mob, new Location(world, fx + stepX + 0.5, feet, fz + stepZ + 0.5),
+                        memory, FENCE_JUMP_VELOCITY, 0.30);
+                memory.terrainAction = "fence jump";
+                memory.terrainCooldown = TERRAIN_COOLDOWN_TICKS;
+            }
+            return;
+        }
+        if (game.hunting() && MiningPolicy.canOpen(front) && !front.isPassable()) return;
         // A step up in front of the mob: the mob jumps over it.
         if (!front.isPassable() && above.isPassable()) {
             if (!plugin.getConfig().getBoolean("ai.jump-over-gaps", true)) return;
-            startJump(mob, goal, memory, JUMP_VELOCITY, 0.2);
+            startJump(mob, new Location(world, fx + 0.5, feet + 1, fz + 0.5), memory, JUMP_VELOCITY, 0.2);
             memory.terrainAction = "step";
             memory.terrainCooldown = TERRAIN_COOLDOWN_TICKS;
             return;
@@ -660,19 +881,38 @@ public final class SiegeBrain {
         switch (action) {
             case GAP -> {
                 if (!plugin.getConfig().getBoolean("ai.jump-over-gaps", true)) return;
-                startJump(mob, goal, memory, JUMP_VELOCITY, 0.3);
+                startJump(mob, new Location(world, fx + stepX + 0.5, feet, fz + stepZ + 0.5),
+                        memory, JUMP_VELOCITY, 0.3);
                 memory.terrainAction = "jump " + width + "/" + drop;
             }
             case BRIDGE -> {
                 if (!bridgingAllowed()) return;
                 // A goal far below is reached by jumping down, not by a bridge
                 // out of a tree top: the drop logic takes the ledge instead.
-                if (goal.getY() < position.getY() - DROP_BELOW) return;
+                if (game.hunting() && plugin.getConfig().getBoolean("ai.drop-down", true)
+                        && goal.getY() < position.getY() - DROP_BELOW
+                        && (Tag.LEAVES.isTagged(position.clone().subtract(0, 0.2, 0).getBlock().getType())
+                            || Tag.LOGS.isTagged(position.clone().subtract(0, 0.2, 0).getBlock().getType()))) return;
                 if (!buildBridge(mob, goal, world, feet, fx, fz)) return;
                 memory.terrainAction = "bridge " + width + "/" + drop;
             }
             default -> { }
         }
+    }
+
+    /** A fence jump needs headroom over the rail and a supported landing. */
+    private boolean fenceLandingClear(World world, int x, int feet, int z, int dx, int dz) {
+        if (dx != 0 && dz != 0) return false;
+        if (feet + 3 >= world.getMaxHeight() || feet - 1 < world.getMinHeight()) return false;
+        int lx = x + dx, lz = z + dz;
+        if (!world.isChunkLoaded(lx >> 4, lz >> 4)) return false;
+        if (!game.insideCombat(new Location(world, lx + 0.5, feet, lz + 0.5))) return false;
+        Block floor = world.getBlockAt(lx, feet - 1, lz);
+        return floor.getType().isSolid() && !dangerous(floor.getType())
+                && walkable(world, lx, feet, lz)
+                && walkable(world, x, feet + 2, z)
+                && world.getBlockAt(x, feet + 1, z).isPassable()
+                && world.getBlockAt(lx, feet + 2, lz).isPassable();
     }
 
     /** How far the ground in front of the mob drops: 0 is the same level. */
@@ -752,8 +992,6 @@ public final class SiegeBrain {
      */
     private boolean buildingAllowed() {
         if (!plugin.getConfig().getBoolean("ai.building-enabled", true)) return false;
-        // A hunting mob builds itself up to a player on a roof right away.
-        if (game.hunting()) return true;
         return AbilityGate.percentOrTime(game.wave(), game.totalWaves(),
                 plugin.getConfig().getInt("ai.building-from-wave-percent", 75),
                 game.waveSeconds(),
@@ -812,6 +1050,7 @@ public final class SiegeBrain {
      */
     private void startJump(Mob mob, Location goal, Memory memory, double vertical, double horizontal) {
         memory.jumpTicks = JUMP_TICKS;
+        memory.jumpGoal = goal.clone();
         memory.jumpVertical = vertical;
         memory.jumpHorizontal = horizontal;
         // The pathfinder would pull the mob back down.
@@ -926,9 +1165,23 @@ public final class SiegeBrain {
      * distance - both with a line of sight. Further away the plugin paths it.
      */
     private boolean engaged(Mob mob, Player target, double distance) {
-        boolean ranged = mob instanceof AbstractSkeleton || mob instanceof Pillager || mob instanceof Blaze;
-        double reach = ranged ? RANGED_ENGAGE_DISTANCE : MELEE_ENGAGE_DISTANCE;
-        return distance <= reach && mob.hasLineOfSight(target);
+        // Wither skeletons are melee; AbstractSkeleton also includes them.
+        boolean ranged = (mob instanceof AbstractSkeleton && !(mob instanceof org.bukkit.entity.WitherSkeleton))
+                || mob instanceof Pillager || mob instanceof Blaze;
+        if (!mob.hasLineOfSight(target)) return false;
+        if (ranged) return distance <= RANGED_ENGAGE_DISTANCE;
+        if (distance > MELEE_ENGAGE_DISTANCE) return false;
+        // A fence can be transparent to line of sight but still block a melee attack.
+        Location from = mob.getLocation(), to = target.getLocation();
+        if (Math.abs(from.getY() - to.getY()) > 1.0) return false;
+        double dx = to.getX() - from.getX(), dz = to.getZ() - from.getZ();
+        double length = Math.hypot(dx, dz);
+        for (double d = 0.25; d < length; d += 0.25) {
+            int x = (int) Math.floor(from.getX() + dx * d / length);
+            int z = (int) Math.floor(from.getZ() + dz * d / length);
+            if (!walkable(mob.getWorld(), x, from.getBlockY(), z)) return false;
+        }
+        return true;
     }
 
     /**
@@ -1148,6 +1401,16 @@ public final class SiegeBrain {
         /** True while the mob is breaking its way towards the player. */
         boolean breaching;
         int pathTick;
+        Location lastPosition;
+        Location lastPathPoint;
+        Location lastPathGoal;
+        final Deque<Location> route = new ArrayDeque<>();
+        Location routeTarget;
+        int routeTicks;
+        int routeCooldown;
+        int climbCooldown;
+        boolean engaged;
+        Location jumpGoal;
         int breakTicks;
         int lostTargetTicks;
         /** The ladder the mob climbs, null while it walks. */
